@@ -115,8 +115,13 @@ function distribute(
   for (const [id, group] of versions) {
     for (const value of group.values()) {
       const { component, stage } = value.evidence;
-      const stages = components.get(component);
-      if (!stages) throw new Error("登记构件与归档证据不一致");
+      // 换版可能把同一票号改派到新构件；已归档证据保留旧归属，
+      // 这里把旧构件作为追加的复核行保留，而不是让整班复核失败或改写归属。
+      let stages = components.get(component);
+      if (!stages) {
+        stages = emptyStages();
+        components.set(component, stages);
+      }
       stages[stage].push(value);
       duplicateOriginals += value.originals.length - 1;
       if (group.size > 1) {
@@ -143,9 +148,11 @@ export async function reviewShift(
   let referenceBytes = 0;
   const catalog = await ledger.documents.list();
   for (const id of catalog) {
-    const source = ledger.registry.source(id.source);
-    if (!source) throw new Error("档案来源未登记");
     const manifest = await ledger.documents.manifest(id);
+    // 每份档案按其回执绑定的登记版本查找来源与作业段；换版不改变旧档的解释依据。
+    const docRegistry = ledger.registryBook.get(manifest.registry) ?? ledger.registry;
+    const source = docRegistry.source(id.source);
+    if (!source) throw new Error("档案来源未登记");
     if (manifest.status === "quarantined") {
       if (source.areas.includes(shift.area)) {
         quarantined.push({ ...id, problem: manifest.problem ?? "archive_quarantine" });

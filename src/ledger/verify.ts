@@ -48,13 +48,16 @@ function checkBinding(expected: ByteBinding, actual: ByteBinding): void {
 
 export async function verifyArchive(ledger: Ledger, id: DocumentId) {
   const stored = await describeDocument(ledger, id);
-  if (stored.manifest.registry !== ledger.registry.fingerprint) {
+  // 对外查证始终使用回执绑定的登记版本；换版后旧档仍可按旧登记核回原范围，
+  // 不会因为服务当前加载了新登记而把旧索引判为不一致。
+  const bound = ledger.registryBook.get(stored.manifest.registry) ?? ledger.registry;
+  if (stored.manifest.registry !== bound.fingerprint) {
     throw new RequestError(422, "archive_registry", "归档使用了另一份站点登记");
   }
   const path = ledger.documents.rawPath(id);
   const expected = { size: stored.manifest.bytes, digest: stored.manifest.digest };
   checkBinding(expected, await byteBinding(path));
-  const rebuilt = await compareChunks(ledger.registry, { file:path, source:id.source, widths:[4096,65536] });
+  const rebuilt = await compareChunks(bound, { file:path, source:id.source, widths:[4096,65536] });
   checkBinding(expected, await byteBinding(path));
   const first = rebuilt.trials[0]!;
   if (!rebuilt.stable || first.digest !== id.digest ||
@@ -65,7 +68,10 @@ export async function verifyArchive(ledger: Ledger, id: DocumentId) {
   }
   return {
     verified: true, observedBytes: expected.size, source: id.source, content: id.digest,
-    registry: stored.manifest.registry, status: stored.manifest.status,
+    registry: stored.manifest.registry,
+    registryEdition: stored.manifest.registryEdition ?? bound.edition,
+    acceptedAt: stored.manifest.acceptedAt,
+    status: stored.manifest.status,
     indexFingerprint: first.index.fingerprint, rows: first.index.records,
   };
 }

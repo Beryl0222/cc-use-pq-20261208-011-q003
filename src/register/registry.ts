@@ -42,6 +42,64 @@ export interface Source {
   areas: string[];
 }
 
+/** 登记换版的身份与生效时间。所有字段可选，旧登记文件无需改动即可读取。 */
+export interface RegistryEdition {
+  fingerprint: string;
+  edition?: string;
+  issuedAt?: string;
+  effectiveFrom?: string;
+  effectiveTo?: string;
+}
+
+export const EDITION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
+export interface RegistrationChange {
+  key: string;
+  shift: string;
+  ticket: string;
+  kind: "added" | "removed" | "changed";
+  oldComponent?: string;
+  newComponent?: string;
+  oldRegistration?: Registration;
+  newRegistration?: Registration;
+}
+
+export function ticketKey(shift: string, ticket: string): string {
+  return `${shift}/${ticket}`;
+}
+
+/** 比较两版登记中同一（交班、票号）键的构件归属，给出造成归属差别的原始条目。 */
+export function diffRegistrations(oldRegistry: Registry, newRegistry: Registry): RegistrationChange[] {
+  const oldMap = new Map(oldRegistry.listRegistrations().map(item => [ticketKey(item.shift, item.ticket), item]));
+  const newMap = new Map(newRegistry.listRegistrations().map(item => [ticketKey(item.shift, item.ticket), item]));
+  const keys = new Set<string>([...oldMap.keys(), ...newMap.keys()]);
+  const changes: RegistrationChange[] = [];
+  for (const key of [...keys].sort()) {
+    const oldRegistration = oldMap.get(key);
+    const newRegistration = newMap.get(key);
+    if (oldRegistration && newRegistration) {
+      if (oldRegistration.component !== newRegistration.component) {
+        changes.push({
+          key, shift: oldRegistration.shift, ticket: oldRegistration.ticket, kind: "changed",
+          oldComponent: oldRegistration.component, newComponent: newRegistration.component,
+          oldRegistration: { ...oldRegistration }, newRegistration: { ...newRegistration },
+        });
+      }
+    } else if (newRegistration) {
+      changes.push({
+        key, shift: newRegistration.shift, ticket: newRegistration.ticket, kind: "added",
+        newComponent: newRegistration.component, newRegistration: { ...newRegistration },
+      });
+    } else if (oldRegistration) {
+      changes.push({
+        key, shift: oldRegistration.shift, ticket: oldRegistration.ticket, kind: "removed",
+        oldComponent: oldRegistration.component, oldRegistration: { ...oldRegistration },
+      });
+    }
+  }
+  return changes;
+}
+
 export function isId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value);
 }
@@ -103,6 +161,14 @@ function put<T>(map: Map<string, T>, key: string, value: T, context: string): vo
 
 export class Registry {
   readonly fingerprint: string;
+  /** 登记文件的原始结构化内容，用于把整版登记快照存入归档。 */
+  readonly document: Data;
+  readonly edition?: string;
+  /** 该登记版本被接受/发布的时刻（登记时间）。 */
+  readonly issuedAt?: string;
+  /** 该版本按记录发生时刻生效的起止（含起、不含止）；缺省表示不按发生时刻分版。 */
+  readonly effectiveFrom?: string;
+  readonly effectiveTo?: string;
   private readonly shifts = new Map<string, Shift>();
   private readonly registrations = new Map<string, Registration>();
   private readonly permissions = new Map<string, Permission[]>();
@@ -110,7 +176,29 @@ export class Registry {
 
   constructor(input: unknown) {
     const data = object(input, "文件");
+    this.document = data;
     this.fingerprint = createHash("sha256").update(JSON.stringify(data)).digest("hex");
+    if (data.edition !== undefined) {
+      if (typeof data.edition !== "string" || !EDITION_PATTERN.test(data.edition)) {
+        throw new Error("登记版本号无效");
+      }
+      this.edition = data.edition;
+    }
+    if (data.issuedAt !== undefined) {
+      if (!isTimestamp(data.issuedAt)) throw new Error("登记发布时间无效");
+      this.issuedAt = data.issuedAt;
+    }
+    if (data.effectiveFrom !== undefined) {
+      if (!isTimestamp(data.effectiveFrom)) throw new Error("登记生效开始时间无效");
+      this.effectiveFrom = data.effectiveFrom;
+    }
+    if (data.effectiveTo !== undefined) {
+      if (!isTimestamp(data.effectiveTo)) throw new Error("登记生效结束时间无效");
+      this.effectiveTo = data.effectiveTo;
+    }
+    if (this.effectiveFrom && this.effectiveTo && this.effectiveFrom >= this.effectiveTo) {
+      throw new Error("登记生效时间范围无效");
+    }
     for (const item of list(data.shifts, "交班")) {
       const row = object(item, "交班");
       const shift: Shift = {
@@ -132,7 +220,7 @@ export class Registry {
       if (!this.shifts.get(registration.shift)?.components.includes(registration.component)) {
         throw new Error("作业票构件必须属于登记的交班范围");
       }
-      const key = this.ticketKey(registration.shift, registration.ticket);
+      const key = ticketKey(registration.shift, registration.ticket);
       put(this.registrations, key, registration, "作业票");
     }
     const areas = new Set([...this.shifts.values()].map(shift => shift.area));
@@ -185,16 +273,26 @@ export class Registry {
   }
 
   registration(shift: string, ticket: string): Registration | undefined {
-    return this.registrations.get(this.ticketKey(shift, ticket));
+    return this.registrations.get(ticketKey(shift, ticket));
+  }
+
+  listRegistrations(): Registration[] {
+    return [...this.registrations.values()].map(item => ({ ...item }));
+  }
+
+  editionRef(): RegistryEdition {
+    return {
+      fingerprint: this.fingerprint,
+      ...(this.edition !== undefined ? { edition: this.edition } : {}),
+      ...(this.issuedAt !== undefined ? { issuedAt: this.issuedAt } : {}),
+      ...(this.effectiveFrom !== undefined ? { effectiveFrom: this.effectiveFrom } : {}),
+      ...(this.effectiveTo !== undefined ? { effectiveTo: this.effectiveTo } : {}),
+    };
   }
 
   permits(actor: string, role: Role, area: string, timestamp: string): boolean {
     const windows = this.permissions.get(this.permissionKey(actor, role, area)) ?? [];
     return windows.some(window => inWindow(timestamp, window));
-  }
-
-  private ticketKey(shift: string, ticket: string): string {
-    return `${shift}/${ticket}`;
   }
 
   private permissionKey(actor: string, role: Role, area: string): string {

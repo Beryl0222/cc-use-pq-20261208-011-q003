@@ -6,6 +6,13 @@ import { isId } from "../register/registry.js";
 import { reviewShift } from "../shift/review.js";
 import type { ComponentReview } from "../shift/review.js";
 import { deskReport } from "../shift/desk.js";
+import { getDeskSlip, issueDeskSlip, listDeskSlips } from "../shift/slips.js";
+import {
+  buildTimeline,
+  compareRegistryEditions,
+  reinterpretDocument,
+  reinterpretShift,
+} from "../shift/edition-review.js";
 import { describeDocument, summarizeEntries } from "../ledger/audit.js";
 import { verifyArchive } from "../ledger/verify.js";
 import type { Span } from "../tabular/csv.js";
@@ -49,6 +56,38 @@ function spanParameter(url: URL): Span | undefined {
   return { start: from, end: safeInteger(end, from + 1, Number.MAX_SAFE_INTEGER) };
 }
 
+async function readJsonBody(request: IncomingMessage, maxBytes = 1024 * 1024): Promise<unknown> {
+  const length = request.headers["content-length"];
+  if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > maxBytes)) {
+    throw new RequestError(413, "body_limit", "请求体超过允许容量");
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.byteLength;
+    if (size > maxBytes) throw new RequestError(413, "body_limit", "请求体超过允许容量");
+    chunks.push(buffer);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  if (raw.trim() === "") return {};
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new RequestError(400, "json_body", "请求体应为合法的 JSON 登记");
+  }
+}
+
+function optionalNote(body: unknown): string | undefined {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
+  const note = (body as { note?: unknown }).note;
+  if (note === undefined) return undefined;
+  if (typeof note !== "string" || note.length > 2000) {
+    throw new RequestError(400, "note_value", "交班单备注应为不超过 2000 字的字符串");
+  }
+  return note;
+}
+
 function method(request: IncomingMessage, response: ServerResponse, expected: string): void {
   if (request.method === expected) return;
   response.setHeader("Allow", expected);
@@ -74,8 +113,67 @@ async function route(
     return;
   }
 
+  if (resource === "registries" && parts.length === 1) {
+    if (request.method === "POST") {
+      queryKeys(url, []);
+      const body = await readJsonBody(request);
+      const registry = await ledger.addRegistry(body);
+      send(response, 201, {
+        active: ledger.registry.fingerprint,
+        registry: registry.editionRef(),
+        editions: ledger.registryBook.list(),
+      });
+      return;
+    }
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, { active: ledger.registry.fingerprint, editions: ledger.registryBook.list() });
+    return;
+  }
+
   if (!isId(id)) throw new RequestError(404, "route", "入口不存在");
+
+  if (resource === "registries" && parts.length === 2 && id === "diff") {
+    method(request, response, "GET");
+    queryKeys(url, ["from", "to"]);
+    const from = url.searchParams.get("from");
+    const to = url.searchParams.get("to");
+    if (from === null || to === null) {
+      throw new RequestError(400, "registry_diff_params", "登记对照需要同时给出 from 与 to");
+    }
+    send(response, 200, compareRegistryEditions(ledger, from, to));
+    return;
+  }
+  if (resource === "registries" && parts.length === 2) {
+    method(request, response, "GET");
+    queryKeys(url, []);
+    const registry = ledger.registryBook.requireRef(id);
+    send(response, 200, { fingerprint: registry.fingerprint, ...registry.document });
+    return;
+  }
+
+  if (resource === "slips" && parts.length === 2) {
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, await getDeskSlip(ledger, id));
+    return;
+  }
+
+  if (resource === "reports" && parts.length === 2) {
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, await getDeskSlip(ledger, id));
+    return;
+  }
+
   if (resource === "shifts" && parts.length === 3 && digest === "desk") {
+    if (request.method === "POST") {
+      queryKeys(url, []);
+      const note = optionalNote(await readJsonBody(request));
+      const slip = await issueDeskSlip(ledger, id, note !== undefined ? { note } : {});
+      send(response, 201, slip);
+      return;
+    }
     method(request, response, "GET");
     queryKeys(url, ["contains", "status", "after", "limit"]);
     const status = url.searchParams.get("status");
@@ -92,6 +190,71 @@ async function route(
       status: status as ComponentReview["status"] | undefined ?? undefined,
       contains, after, limit,
     }));
+    return;
+  }
+  if (resource === "shifts" && parts.length === 3 && digest === "slips") {
+    if (request.method === "POST") {
+      queryKeys(url, []);
+      const note = optionalNote(await readJsonBody(request));
+      const slip = await issueDeskSlip(ledger, id, note !== undefined ? { note } : {});
+      send(response, 201, slip);
+      return;
+    }
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, { shift: id, slips: await listDeskSlips(ledger, id) });
+    return;
+  }
+  if (resource === "shifts" && parts.length === 3 && digest === "reports") {
+    if (request.method === "POST") {
+      queryKeys(url, []);
+      const note = optionalNote(await readJsonBody(request));
+      const slip = await issueDeskSlip(ledger, id, note !== undefined ? { note } : {});
+      send(response, 201, slip);
+      return;
+    }
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, { shift: id, reports: await listDeskSlips(ledger, id) });
+    return;
+  }
+  if (resource === "shifts" && parts.length === 3 && digest === "finalize" && request.method === "POST") {
+    queryKeys(url, []);
+    const note = optionalNote(await readJsonBody(request));
+    const slip = await issueDeskSlip(ledger, id, note !== undefined ? { note } : {});
+    send(response, 201, slip);
+    return;
+  }
+  if (resource === "shifts" && parts.length === 3 && (digest === "timeline" || digest === "records")) {
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, await buildTimeline(ledger, id));
+    return;
+  }
+  if (resource === "shifts" && parts.length === 3 && digest === "reinterpret") {
+    method(request, response, "GET");
+    queryKeys(url, ["registry"]);
+    const target = url.searchParams.get("registry") ?? undefined;
+    send(response, 200, await reinterpretShift(ledger, id, target));
+    return;
+  }
+  if (resource === "shifts" && parts.length === 4 && digest === "slips" && detail) {
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, await getDeskSlip(ledger, detail));
+    return;
+  }
+  if (resource === "shifts" && parts.length === 4 && digest === "desk" && detail === "issues") {
+    if (request.method === "POST") {
+      queryKeys(url, []);
+      const note = optionalNote(await readJsonBody(request));
+      const slip = await issueDeskSlip(ledger, id, note !== undefined ? { note } : {});
+      send(response, 201, slip);
+      return;
+    }
+    method(request, response, "GET");
+    queryKeys(url, []);
+    send(response, 200, { shift: id, slips: await listDeskSlips(ledger, id) });
     return;
   }
   if (resource === "shifts" && parts.length === 2) {
@@ -135,12 +298,27 @@ async function route(
     send(response, 200, await verifyArchive(ledger, document));
     return;
   }
+  if (parts.length === 4 && detail === "reinterpret") {
+    queryKeys(url, ["registry"]);
+    const target = url.searchParams.get("registry") ?? undefined;
+    send(response, 200, await reinterpretDocument(ledger, document, target));
+    return;
+  }
   if (parts.length === 4 && detail === "rows") {
     queryKeys(url, ["after", "limit"]);
     const after = safeInteger(url.searchParams.get("after") ?? "0", 0, Number.MAX_SAFE_INTEGER);
     const limit = safeInteger(url.searchParams.get("limit") ?? "20", 1, 100);
+    const manifest = await ledger.documents.manifest(document);
     const page = await ledger.documents.page(document, after, limit);
-    send(response, 200, {...page, decisionCounts: summarizeEntries(page.rows)});
+    send(response, 200, {
+      ...page,
+      decisionCounts: summarizeEntries(page.rows),
+      acceptance: {
+        acceptedAt: manifest.acceptedAt,
+        registry: manifest.registry,
+        ...(manifest.registryEdition !== undefined ? { registryEdition: manifest.registryEdition } : {}),
+      },
+    });
     return;
   }
   if (parts.length === 5 && detail === "raw" && row) {

@@ -9,6 +9,10 @@ export interface DocumentId {
 export interface Manifest extends DocumentId {
   schema: 1;
   registry: string;
+  /** 材料包被服务接受并完成归档的时刻（区别于每条记录的 observed_at）。 */
+  acceptedAt: string;
+  /** 接受时所绑定登记的版本号（若登记文件声明了 edition）。 */
+  registryEdition?: string;
   bytes: number;
   status: "indexed" | "quarantined";
   counts: { admitted: number; rejected: number; indexed: number };

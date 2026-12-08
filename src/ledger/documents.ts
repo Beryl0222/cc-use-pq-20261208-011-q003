@@ -27,14 +27,31 @@ export class Documents {
   private readonly committed: string;
   private readonly staging: string;
   private gate: Promise<void> = Promise.resolve();
+  private registryFingerprint: string;
+  private resolveRegistry?: (fingerprint: string) => boolean;
 
   constructor(
-    root: string,
-    private readonly registry: string,
+    private readonly root: string,
+    registry: string,
     private readonly catalogSize: number,
+    options: { resolveRegistry?: (fingerprint: string) => boolean } = {},
   ) {
+    this.registryFingerprint = registry;
+    this.resolveRegistry = options.resolveRegistry;
     this.committed = join(root, "documents");
     this.staging = join(root, "receiving");
+  }
+
+  get archiveRoot(): string {
+    return this.root;
+  }
+
+  setRegistryFingerprint(fingerprint: string): void {
+    this.registryFingerprint = fingerprint;
+  }
+
+  setRegistryResolver(resolver: (fingerprint: string) => boolean): void {
+    this.resolveRegistry = resolver;
   }
 
   async open(): Promise<void> {
@@ -46,7 +63,7 @@ export class Documents {
       const path = join(stage, "registry");
       const handle = await open(path, "wx", 0o600);
       try {
-        await handle.writeFile(this.registry);
+        await handle.writeFile(this.registryFingerprint);
         await handle.sync();
       } finally {
         await handle.close();
@@ -57,7 +74,10 @@ export class Documents {
         if (!hasCode(error, "EEXIST")) throw error;
       }
       await syncDirectory(this.committed);
-      if (await readFile(binding, "utf8") !== this.registry) {
+      const bound = await readFile(binding, "utf8");
+      // 单登记绑定模式保持历史强校验：换一份未登记的登记直接拒绝打开。
+      // 多版本登记簿模式下，归档可同时保存多版登记，回执指纹由登记簿解析。
+      if (bound !== this.registryFingerprint && !this.resolveRegistry?.(bound)) {
         throw new Error("归档已绑定另一份登记，请使用对应登记或另选归档目录");
       }
     } finally {
@@ -81,8 +101,10 @@ export class Documents {
       } catch (error) {
         if (!hasCode(error, "EEXIST") && !hasCode(error, "ENOTEMPTY")) throw error;
         const existing = await this.manifest(manifest);
-        if (existing.bytes !== manifest.bytes || existing.registry !== manifest.registry ||
-            existing.status !== manifest.status) {
+        // 同一原始摘要就是同一份原档；换版后重复上传仍返回最初的回执，
+        // 回执上的登记指纹保留首次接受时的版本，不能被新登记覆盖。
+        if (existing.bytes !== manifest.bytes || existing.status !== manifest.status ||
+            existing.problem !== manifest.problem) {
           throw new Error("已有原档与本次接收不一致");
         }
         return false;
@@ -124,8 +146,10 @@ export class Documents {
       if (!hasCode(error, "ENOENT")) throw error;
       throw new RequestError(404, "document_missing", "未找到已接收的原档");
     }
-    const entry: Manifest = JSON.parse(raw);
-    if (entry.schema !== 1 || entry.registry !== this.registry ||
+    const entry: Manifest = JSON.parse(raw) as Manifest;
+    const registryAccepted = entry.registry === this.registryFingerprint ||
+      this.resolveRegistry?.(entry.registry) === true;
+    if (entry.schema !== 1 || !registryAccepted ||
         entry.digest !== id.digest || entry.source !== id.source) {
       throw new Error("原档回执与归档身份不匹配");
     }
